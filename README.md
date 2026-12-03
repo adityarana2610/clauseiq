@@ -2,10 +2,6 @@
 
 An enterprise-grade Retrieval-Augmented Generation (RAG) system for insurance policy Q&A. Upload insurance policy PDFs, ask natural language questions, and get grounded, cited answers backed by real document excerpts — not hallucinated responses.
 
-Built to be fully defensible in a technical interview: every design decision has a measurable outcome, and every experiment produces a number.
-
-**Status:** Phase 1 (core pipeline), Phase 2 (data + retrieval evaluation), and Phase 3 (LLM generation, citations & hallucination guardrails) complete.
-
 ---
 
 ## Problem Statement
