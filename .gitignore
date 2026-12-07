@@ -18,6 +18,15 @@ data/raw_pdfs/
 raw_pdfs_v1/
 raw_pdfs_v2/
 data/faiss_index*
+data/uploaded_pdfs/
+
+# Telemetry (local SQLite)
+data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# Tests
+.pytest_cache/
 
 # IDE
 .idea/

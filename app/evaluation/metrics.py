@@ -10,6 +10,8 @@ Metrics:
 
 import re
 
+from app.observability.telemetry import is_refusal_answer
+
 
 def recall_at_k(
     retrieved_chunks: list[dict],
@@ -116,25 +118,11 @@ def compute_refusal_rate(results: list[dict]) -> dict:
             "num_unanswerable": int,
         }
     """
-    _REFUSAL_PHRASES = [
-        "cannot find",
-        "not in the",
-        "not mentioned",
-        "no information",
-        "don't have",
-        "do not have",
-        "unable to find",
-    ]
-
     unanswerable = [r for r in results if not r.get("is_answerable", True)]
     if not unanswerable:
         return {"refusal_rate": None, "num_unanswerable": 0}
 
-    refusals = 0
-    for r in unanswerable:
-        answer_lower = r.get("answer", "").lower()
-        if any(phrase in answer_lower for phrase in _REFUSAL_PHRASES):
-            refusals += 1
+    refusals = sum(1 for r in unanswerable if is_refusal_answer(r.get("answer", "")))
 
     return {
         "refusal_rate": refusals / len(unanswerable),

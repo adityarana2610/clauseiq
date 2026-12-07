@@ -9,7 +9,20 @@ from typing import Optional
 import fitz  # PyMuPDF
 
 
-def extract_pages(pdf_path: str | Path) -> list[dict]:
+_VALID_DOC_TYPES = {"policy", "endorsement", "claim", "exclusion"}
+
+
+def resolve_doc_type(filename: str, doc_type_override: str | None = None) -> str:
+    """Use an explicit doc_type when valid, else infer from the filename."""
+    if doc_type_override and doc_type_override.lower() in _VALID_DOC_TYPES:
+        return doc_type_override.lower()
+    return _infer_doc_type(filename)
+
+
+def extract_pages(
+    pdf_path: str | Path,
+    doc_type_override: str | None = None,
+) -> list[dict]:
     """
     Extract all pages from a PDF as a list of page dicts.
 
@@ -25,7 +38,7 @@ def extract_pages(pdf_path: str | Path) -> list[dict]:
     if not pdf_path.exists():
         raise FileNotFoundError(f"PDF not found: {pdf_path}")
 
-    doc_type = _infer_doc_type(pdf_path.name)
+    doc_type = resolve_doc_type(pdf_path.name, doc_type_override)
     pages = []
 
     with fitz.open(str(pdf_path)) as pdf:

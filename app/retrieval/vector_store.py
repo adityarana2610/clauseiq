@@ -98,6 +98,19 @@ class VectorStore:
 
         return results
 
+    def remove_document(self, document: str) -> int:
+        """
+        Remove every chunk belonging to `document` (used when a PDF is re-uploaded).
+        Returns the number of chunks removed.
+        """
+        ids = [i for i, c in enumerate(self.chunks) if c.get("document") == document]
+        if not ids:
+            return 0
+        self.index.remove_ids(np.array(ids, dtype=np.int64))
+        drop = set(ids)
+        self.chunks = [c for i, c in enumerate(self.chunks) if i not in drop]
+        return len(ids)
+
     # ─── Persistence ──────────────────────────────────────────────────────────
 
     def save(self, path: str | Path) -> None:

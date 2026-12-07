@@ -16,11 +16,12 @@ numpy>=2.1.0
 # Reranker
 # sentence-transformers already covers cross-encoder
 
-# LLM - Google Gemini
-google-generativeai>=0.8.0
+# LLM - Google Gemini (Free Tier) via the google-genai SDK
+google-genai>=1.0.0
 
 # UI
 streamlit>=1.38.0
+requests>=2.31.0
 
 # Utilities
 python-dotenv>=1.0.0
@@ -29,3 +30,7 @@ tiktoken>=0.7.0
 
 # Evaluation
 rouge-score>=0.1.2
+
+# Testing (all LLM calls are mocked)
+pytest>=8.0.0
+httpx>=0.27.0
