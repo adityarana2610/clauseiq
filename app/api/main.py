@@ -7,6 +7,7 @@ Endpoints:
   POST /ask          → ask a question (JSON response)
   POST /ask/stream   → ask a question (Server-Sent Events stream)
   GET  /metrics      → query observability metrics from SQLite telemetry
+  GET  /documents/{document}/page/{page}?highlight=... → highlighted page PNG
 
 Run with:
     uvicorn app.api.main:app --reload --port 8000
@@ -21,10 +22,16 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
 from app.pipeline import RAGPipeline
+from app.visualization.pdf_highlighter import (
+    InvalidDocumentName,
+    PageOutOfRange,
+    render_highlighted_page,
+    resolve_pdf_path,
+)
 
 
 # ─── App Setup ────────────────────────────────────────────────────────────────
@@ -34,7 +41,13 @@ _pipeline: RAGPipeline | None = None
 _pipeline_lock = threading.Lock()
 FAISS_INDEX_PATH = os.getenv("FAISS_INDEX_PATH", "data/faiss_index")
 UPLOAD_PDF_DIR = Path(os.getenv("UPLOAD_PDF_DIR", "data/uploaded_pdfs"))
+RAW_PDF_DIR = Path(os.getenv("RAW_PDF_DIR", "raw_pdfs_v2"))
 VALID_DOC_TYPES = {"auto", "unknown", "policy", "endorsement", "claim", "exclusion"}
+
+
+def pdf_search_dirs() -> list[Path]:
+    """Uploaded PDFs take precedence over the bundled sample corpus."""
+    return [UPLOAD_PDF_DIR, RAW_PDF_DIR, Path("data/raw_pdfs")]
 
 
 def get_pipeline() -> RAGPipeline:
@@ -159,16 +172,66 @@ def list_documents():
         doc_summary[doc]["num_chunks"] += 1
 
     result = []
+    search_dirs = pdf_search_dirs()
     for doc_info in doc_summary.values():
         result.append(
             {
                 **doc_info,
                 "pages": sorted(doc_info["pages"]),
                 "num_pages": len(doc_info["pages"]),
+                "pdf_available": _pdf_available(doc_info["document"], search_dirs),
             }
         )
 
     return {"documents": result, "total": len(result)}
+
+
+def _pdf_available(document: str, search_dirs: list[Path]) -> bool:
+    try:
+        return resolve_pdf_path(document, search_dirs) is not None
+    except InvalidDocumentName:
+        return False
+
+
+@app.get(
+    "/documents/{document}/page/{page}",
+    responses={200: {"content": {"image/png": {}}}},
+    response_class=Response,
+)
+def render_document_page(
+    document: str,
+    page: int,
+    highlight: str | None = Query(default=None, max_length=1000),
+    dpi: int = Query(default=150, ge=72, le=220),
+):
+    """
+    Render a PDF page as PNG, with `highlight` text marked in yellow.
+    Headers: X-Highlight-Matches (regions highlighted), X-Page-Count.
+    """
+    if page < 1:
+        raise HTTPException(status_code=400, detail="Page must be >= 1.")
+    try:
+        pdf_path = resolve_pdf_path(document, pdf_search_dirs())
+    except InvalidDocumentName as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if pdf_path is None:
+        raise HTTPException(status_code=404, detail=f"PDF not found for document '{document}'.")
+
+    try:
+        png, matches, total = render_highlighted_page(pdf_path, page, highlight, dpi=dpi)
+    except PageOutOfRange as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+    return Response(
+        content=png,
+        media_type="image/png",
+        headers={
+            "X-Highlight-Matches": str(matches),
+            "X-Page-Count": str(total),
+            "Cache-Control": "public, max-age=60",
+            "Access-Control-Expose-Headers": "X-Highlight-Matches, X-Page-Count",
+        },
+    )
 
 
 @app.post("/upload")

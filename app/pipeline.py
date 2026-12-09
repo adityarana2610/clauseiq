@@ -21,6 +21,7 @@ from app.ingestion.cleaner import clean_pages
 from app.ingestion.chunker import chunk_pages
 from app.observability.telemetry import TelemetryLogger, is_refusal_answer
 from app.retrieval.vector_store import VectorStore
+from app.visualization.pdf_highlighter import extract_best_snippet
 
 # Load .env so GOOGLE_API_KEY is available
 load_dotenv()
@@ -217,7 +218,7 @@ class RAGPipeline:
     # ─── Helpers ──────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _sources(chunks: list[dict]) -> list[dict]:
+    def _sources(chunks: list[dict], query: str = "") -> list[dict]:
         return [
             {
                 "document": c["document"],
@@ -225,6 +226,9 @@ class RAGPipeline:
                 "doc_type": c["doc_type"],
                 "chunk_id": c.get("chunk_id"),
                 "score": c.get("rerank_score", c.get("score", 0.0)),
+                "snippet": extract_best_snippet(
+                    c.get("text", ""), query, document=c["document"]
+                ),
             }
             for c in chunks
         ]
@@ -311,7 +315,7 @@ class RAGPipeline:
         return {
             "question": question,
             "answer": answer,
-            "sources": self._sources(chunks),
+            "sources": self._sources(chunks, question),
             "model": model_used,
             "num_chunks_used": len(chunks),
             "timings": timings,
@@ -344,7 +348,7 @@ class RAGPipeline:
 
         yield {
             "type": "sources",
-            "sources": self._sources(chunks),
+            "sources": self._sources(chunks, question),
             "timings": dict(timings),
             "top_rerank_score": top_rerank,
         }

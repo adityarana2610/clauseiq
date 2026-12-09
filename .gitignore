@@ -33,8 +33,9 @@ data/*.db-shm
 .vscode/
 *.code-workspace
 
-# Streamlit
-.streamlit/
+# Streamlit (commit theme config, ignore secrets)
+.streamlit/*
+!.streamlit/config.toml
 
 # Notebooks output
 notebooks/**/*.ipynb_checkpoints
