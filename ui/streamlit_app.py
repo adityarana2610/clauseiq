@@ -29,7 +29,10 @@ from styles import (  # noqa: E402
     CUSTOM_CSS,
     assistant_header_html,
     brand_header_html,
+    compare_alert_html,
+    compare_row_card_html,
     corpus_breakdown_html,
+    doc_type_badge_html,
     hero_header_html,
     kb_doc_row_html,
     kpi_card_html,
@@ -47,6 +50,26 @@ SAMPLE_SCENARIOS = [
     ("DEDUCTIBLE CHECK", "What is the deductible for flood damage?"),
     ("WAITING PERIOD", "How long is the waiting period for the flood endorsement?"),
     ("EXCLUSION AUDIT", "What exclusions apply to home policies?"),
+]
+COMPARE_PRESETS = [
+    (
+        "ENDORSEMENT OVERRIDE",
+        "Home Standard vs. Flood Endorsement",
+        "policy_home_standard_001",
+        "endorsement_flood_addon_001",
+    ),
+    (
+        "TIER UPGRADE DIFF",
+        "Home Standard vs. Home Premium",
+        "policy_home_standard_001",
+        "policy_home_premium_002",
+    ),
+    (
+        "MOTOR COVERAGE DIFF",
+        "Motor Basic vs. Motor Comprehensive",
+        "policy_motor_basic_001",
+        "policy_motor_comprehensive_002",
+    ),
 ]
 
 # Bypass system HTTP proxies for local backend calls (avoids VPN/proxy interference on Windows)
@@ -67,12 +90,16 @@ st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 def _init_state() -> None:
     defaults = {
-        "nav": "workspace",           # "workspace" | "observability"
+        "nav": "workspace",           # "workspace" | "compare" | "observability"
         "left_mode": "kb",            # "kb" | "viewer"
         "messages": [],               # list of {role, content, sources, meta, error}
         "citation": None,             # {document, page, source_page, snippet, chunk_id}
         "pending_prompt": None,       # set by quick-prompt chips
         "stream_mode": True,
+        "compare_doc_a": None,
+        "compare_doc_b": None,
+        "compare_result": None,       # response dict from POST /compare
+        "compare_preview": None,      # {document, page, source_page, quote}
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -195,6 +222,33 @@ def _queue_prompt(prompt_text: str) -> None:
     st.session_state.pending_prompt = prompt_text
 
 
+def _apply_compare_preset(doc_a: str, doc_b: str) -> None:
+    st.session_state.compare_doc_a = doc_a
+    st.session_state.compare_doc_b = doc_b
+    st.session_state.cmp_sel_a = doc_a
+    st.session_state.cmp_sel_b = doc_b
+    st.session_state.compare_preview = None
+
+
+def _open_compare_pdf(document: str, page: int, quote: str) -> None:
+    st.session_state.compare_preview = {
+        "document": document,
+        "page": int(page),
+        "source_page": int(page),
+        "quote": quote or "",
+    }
+
+
+def _shift_compare_page(delta: int) -> None:
+    prev = st.session_state.get("compare_preview")
+    if prev:
+        prev["page"] = max(1, prev["page"] + delta)
+
+
+def _close_compare_pdf() -> None:
+    st.session_state.compare_preview = None
+
+
 # ─── Sidebar Rail (Zone 1) ────────────────────────────────────────────────────
 
 backend_ok, health_data, health_err = fetch_health()
@@ -224,6 +278,14 @@ with st.sidebar:
         args=("workspace",),
         width="stretch",
         key="nav_workspace",
+    )
+    st.button(
+        "⚖️  Compare Policies",
+        type="primary" if st.session_state.nav == "compare" else "secondary",
+        on_click=_set_nav,
+        args=("compare",),
+        width="stretch",
+        key="nav_compare",
     )
     st.button(
         "📊  Observability",
@@ -630,6 +692,255 @@ if st.session_state.nav == "workspace":
         if prompt_to_run:
             run_query(prompt_to_run, stream_placeholder)
             st.rerun()
+
+
+# ─── Main View: Compare Policies (Step 3) ────────────────────────────────────
+
+elif st.session_state.nav == "compare":
+    st.markdown(
+        '<div class="hero-bar">'
+        '  <div>'
+        '    <div class="hero-title">⚖️ Policy &amp; Endorsement Diff Matrix</div>'
+        '    <div class="hero-sub">Full-document side-by-side comparison using Gemini structured JSON output — detects endorsement overrides, tier deltas &amp; clause conflicts.</div>'
+        '  </div>'
+        '  <div class="pipeline-flow">'
+        '    <span class="flow-node">All Chunks A+B</span><span class="flow-arrow">→</span>'
+        '    <span class="flow-node teal">JSON Schema</span><span class="flow-arrow">→</span>'
+        '    <span class="flow-node">Override Audit</span>'
+        '  </div>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    all_doc_names = sorted({d["document"] for d in indexed_docs})
+    doc_type_map = {d["document"]: d.get("doc_type", "unknown") for d in indexed_docs}
+
+    if len(all_doc_names) < 2:
+        st.info("Index at least 2 PDF documents in the Workspace to run a side-by-side comparison.")
+    else:
+        # 1-Click Presets
+        available_presets = [
+            p for p in COMPARE_PRESETS if p[2] in all_doc_names and p[3] in all_doc_names
+        ]
+        if available_presets:
+            st.markdown("**Quick Presets**")
+            p_cols = st.columns(len(available_presets), gap="medium")
+            for idx, (tag, title, pa, pb) in enumerate(available_presets):
+                with p_cols[idx]:
+                    with st.container(border=True):
+                        st.markdown(f'<span class="scenario-tag">{tag}</span>', unsafe_allow_html=True)
+                        st.markdown(f"**{title}**")
+                        st.button(
+                            "Load pair →",
+                            key=f"cmp_preset_{idx}",
+                            on_click=_apply_compare_preset,
+                            args=(pa, pb),
+                            width="stretch",
+                        )
+            st.write("")
+
+        # Sync default selections safely (also initialize selectbox widget keys)
+        if st.session_state.get("cmp_sel_a") not in all_doc_names:
+            default_a = st.session_state.compare_doc_a if st.session_state.compare_doc_a in all_doc_names else all_doc_names[0]
+            st.session_state.cmp_sel_a = default_a
+        if st.session_state.get("cmp_sel_b") not in all_doc_names:
+            default_b = st.session_state.compare_doc_b if st.session_state.compare_doc_b in all_doc_names else next(
+                (d for d in all_doc_names if d != st.session_state.cmp_sel_a), all_doc_names[0]
+            )
+            st.session_state.cmp_sel_b = default_b
+
+        sel_a, sel_b, sel_focus, sel_btn = st.columns([1.4, 1.4, 1.6, 0.9], gap="medium")
+        with sel_a:
+            doc_a = st.selectbox(
+                "Document A (Base Policy)",
+                all_doc_names,
+                key="cmp_sel_a",
+            )
+            st.session_state.compare_doc_a = doc_a
+            st.markdown(doc_type_badge_html(doc_type_map.get(doc_a, "unknown")), unsafe_allow_html=True)
+        with sel_b:
+            doc_b = st.selectbox(
+                "Document B (Peer / Endorsement)",
+                all_doc_names,
+                key="cmp_sel_b",
+            )
+            st.session_state.compare_doc_b = doc_b
+            st.markdown(doc_type_badge_html(doc_type_map.get(doc_b, "unknown")), unsafe_allow_html=True)
+        with sel_focus:
+            focus_text = st.text_input(
+                "Focus area (optional)",
+                placeholder="e.g. deductibles, waiting periods, exclusions",
+                key="cmp_focus",
+            )
+        with sel_btn:
+            st.write("")
+            st.write("")
+            run_cmp = st.button(
+                "⚖️ Compare",
+                type="primary",
+                disabled=(doc_a == doc_b),
+                width="stretch",
+                key="cmp_run_btn",
+            )
+
+        if doc_a == doc_b:
+            st.warning("Select two different documents to compare.")
+
+        if run_cmp and doc_a != doc_b:
+            st.session_state.compare_preview = None
+            with st.spinner(f"Comparing {doc_a} vs {doc_b} (full-document structured analysis)..."):
+                try:
+                    resp = _http.post(
+                        f"{API_URL}/compare",
+                        json={
+                            "doc_a": doc_a,
+                            "doc_b": doc_b,
+                            "focus": focus_text.strip() or None,
+                        },
+                        timeout=120,
+                    )
+                    if resp.status_code == 200:
+                        st.session_state.compare_result = resp.json()
+                    else:
+                        try:
+                            detail = resp.json().get("detail", resp.text)
+                        except ValueError:
+                            detail = resp.text
+                        st.error(f"Comparison failed: {detail}")
+                except requests.exceptions.ConnectionError as e:
+                    st.error(f"Connection to backend failed ({type(e).__name__}): {e}")
+                except Exception as e:
+                    st.error(f"Unexpected error: {e}")
+
+        # Render comparison result
+        cmp_res = st.session_state.get("compare_result")
+        if cmp_res:
+            st.divider()
+            st.markdown(
+                f'<div class="chat-welcome-card">'
+                f'<b>Executive Summary ({html.escape(cmp_res["doc_a"])} vs {html.escape(cmp_res["doc_b"])})</b><br/>'
+                f'{html.escape(cmp_res["executive_summary"])}'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+
+            alert_html = compare_alert_html(
+                cmp_res.get("has_endorsement_override", False),
+                cmp_res.get("has_conflict", False),
+                cmp_res.get("override_or_conflict_alerts") or [],
+            )
+            if alert_html:
+                st.markdown(alert_html, unsafe_allow_html=True)
+
+            st.markdown(telemetry_strip_html(cmp_res), unsafe_allow_html=True)
+
+            counts = cmp_res.get("status_counts") or {}
+            rows = cmp_res.get("rows") or []
+            ck = st.columns(5, gap="medium")
+            ck[0].markdown(kpi_card_html("Dimensions", str(len(rows))), unsafe_allow_html=True)
+            ck[1].markdown(
+                kpi_card_html("Overrides", str(counts.get("endorsement_override", 0)), "amber"),
+                unsafe_allow_html=True,
+            )
+            ck[2].markdown(
+                kpi_card_html("Conflicts", str(counts.get("conflict", 0))),
+                unsafe_allow_html=True,
+            )
+            ck[3].markdown(
+                kpi_card_html("Differences", str(counts.get("difference", 0)), "indigo"),
+                unsafe_allow_html=True,
+            )
+            ck[4].markdown(
+                kpi_card_html("Matches", str(counts.get("match", 0)), "teal"),
+                unsafe_allow_html=True,
+            )
+            st.write("")
+
+            # Filter controls
+            f_col, _ = st.columns([2, 3])
+            with f_col:
+                status_filter = st.selectbox(
+                    "Filter rows by status",
+                    ["All rows", "Overrides & Conflicts", "Differences", "Matches", "Single-doc only"],
+                    key="cmp_row_filter",
+                )
+
+            def _row_matches(r: dict) -> bool:
+                s = r.get("status")
+                if status_filter == "Overrides & Conflicts":
+                    return s in ("endorsement_override", "conflict")
+                if status_filter == "Differences":
+                    return s == "difference"
+                if status_filter == "Matches":
+                    return s == "match"
+                if status_filter == "Single-doc only":
+                    return s in ("only_in_a", "only_in_b")
+                return True
+
+            shown_rows = [r for r in rows if _row_matches(r)]
+
+            has_pdf_preview = bool(st.session_state.get("compare_preview"))
+            if has_pdf_preview:
+                m_col, p_col = st.columns([1.25, 0.95], gap="large")
+            else:
+                m_col, p_col = st.container(), None
+
+            with m_col:
+                if not shown_rows:
+                    st.info("No comparison rows match the selected status filter.")
+                for i, row in enumerate(shown_rows):
+                    st.markdown(
+                        compare_row_card_html(row, cmp_res["doc_a"], cmp_res["doc_b"]),
+                        unsafe_allow_html=True,
+                    )
+                    b1, b2, _ = st.columns([1.2, 1.2, 2.6])
+                    if row.get("doc_a_page"):
+                        b1.button(
+                            f"🔍 Inspect A · p.{row['doc_a_page']}",
+                            key=f"cmp_inspect_a_{i}_{row['dimension'][:20]}",
+                            on_click=_open_compare_pdf,
+                            args=(cmp_res["doc_a"], row["doc_a_page"], row.get("doc_a_quote") or row.get("doc_a_value", "")),
+                            width="stretch",
+                        )
+                    if row.get("doc_b_page"):
+                        b2.button(
+                            f"🔍 Inspect B · p.{row['doc_b_page']}",
+                            key=f"cmp_inspect_b_{i}_{row['dimension'][:20]}",
+                            on_click=_open_compare_pdf,
+                            args=(cmp_res["doc_b"], row["doc_b_page"], row.get("doc_b_quote") or row.get("doc_b_value", "")),
+                            width="stretch",
+                        )
+
+            if p_col is not None:
+                with p_col:
+                    prev = st.session_state.compare_preview
+                    on_src = prev["page"] == prev["source_page"]
+                    hl = prev["quote"] if (on_src and prev["quote"]) else None
+                    try:
+                        png, matches, total = fetch_page_image(prev["document"], prev["page"], hl)
+                        st.markdown(
+                            '<div class="pdf-bezel-header">'
+                            f'  <span>📑 <b>{html.escape(prev["document"])}.pdf</b></span>'
+                            f'  <span class="pdf-page-chip">Page {prev["page"]} / {total}</span>'
+                            '</div>',
+                            unsafe_allow_html=True,
+                        )
+                        pn = st.columns([1, 1, 1])
+                        pn[0].button("◀ Prev", on_click=_shift_compare_page, args=(-1,),
+                                     disabled=prev["page"] <= 1, width="stretch", key="cmp_pdf_prev")
+                        pn[1].button("Next ▶", on_click=_shift_compare_page, args=(1,),
+                                     disabled=prev["page"] >= total, width="stretch", key="cmp_pdf_next")
+                        pn[2].button("✖ Close", on_click=_close_compare_pdf,
+                                     width="stretch", key="cmp_pdf_close")
+                        if on_src and hl:
+                            st.caption(
+                                f"✨ {matches} highlighted region(s)" if matches
+                                else "⚠️ Exact quote not located on page."
+                            )
+                        st.image(png, width="stretch")
+                    except Exception as e:
+                        st.error(f"Could not render page: {e}")
+                        st.button("✖ Close", on_click=_close_compare_pdf, key="cmp_pdf_err_close")
 
 
 # ─── Main View: Observability Dashboard ───────────────────────────────────────

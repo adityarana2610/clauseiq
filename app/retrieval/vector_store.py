@@ -111,6 +111,22 @@ class VectorStore:
         self.chunks = [c for i, c in enumerate(self.chunks) if i not in drop]
         return len(ids)
 
+    def get_document_chunks(
+        self,
+        document: str,
+        max_chunks: int | None = 30,
+    ) -> list[dict]:
+        """
+        Return all chunks belonging to `document`, sorted in reading order
+        by (page, chunk_id). Used for full-document comparison so no clauses
+        are dropped by top-k similarity truncation.
+        """
+        matched = [dict(c) for c in self.chunks if c.get("document") == document]
+        matched.sort(key=lambda c: (int(c.get("page", 0)), str(c.get("chunk_id", ""))))
+        if max_chunks is not None and len(matched) > max_chunks:
+            return matched[:max_chunks]
+        return matched
+
     # ─── Persistence ──────────────────────────────────────────────────────────
 
     def save(self, path: str | Path) -> None:

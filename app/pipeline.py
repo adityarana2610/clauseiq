@@ -16,6 +16,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from app.generation.prompt import build_compare_prompt
+from app.generation.schemas import PolicyComparisonOutput
 from app.ingestion.pdf_parser import extract_all_pdfs, extract_pages
 from app.ingestion.cleaner import clean_pages
 from app.ingestion.chunker import chunk_pages
@@ -405,6 +407,134 @@ class RAGPipeline:
             "num_chunks_used": len(chunks),
             "top_rerank_score": top_rerank,
             "is_refusal": refusal,
+        }
+
+    # ─── Step 3: Side-by-Side Policy & Endorsement Diff Matrix ───────────────
+
+    def compare_documents(
+        self,
+        doc_a: str,
+        doc_b: str,
+        focus: str | None = None,
+        temperature: float = 0.1,
+        max_tokens: int = 8192,
+        endpoint: str = "/compare",
+    ) -> dict:
+        """
+        Fetch all chunks for `doc_a` and `doc_b` and generate a structured
+        side-by-side comparison matrix with endorsement override / conflict flags.
+
+        Raises:
+            ValueError: if doc_a or doc_b is empty or both refer to the same document.
+            KeyError:   if either document is not indexed in the vector store.
+            RuntimeError: if the LLM is unavailable.
+        """
+        doc_a = (doc_a or "").strip()
+        doc_b = (doc_b or "").strip()
+        if not doc_a or not doc_b:
+            raise ValueError("Both doc_a and doc_b must be non-empty document names.")
+        if doc_a == doc_b:
+            raise ValueError("Select two different documents to compare.")
+
+        t_start = time.perf_counter()
+        t_fetch = time.perf_counter()
+        chunks_a = self.vector_store.get_document_chunks(doc_a)
+        chunks_b = self.vector_store.get_document_chunks(doc_b)
+        fetch_ms = _ms(t_fetch)
+
+        if not chunks_a:
+            raise KeyError(f"Document '{doc_a}' not found in the index.")
+        if not chunks_b:
+            raise KeyError(f"Document '{doc_b}' not found in the index.")
+
+        self._require_llm()
+
+        doc_a_type = chunks_a[0].get("doc_type", "unknown")
+        doc_b_type = chunks_b[0].get("doc_type", "unknown")
+        prompt = build_compare_prompt(
+            doc_a=doc_a,
+            doc_a_type=doc_a_type,
+            chunks_a=chunks_a,
+            doc_b=doc_b,
+            doc_b_type=doc_b_type,
+            chunks_b=chunks_b,
+            focus=focus,
+        )
+
+        t_llm = time.perf_counter()
+        res = self.llm.generate_structured(
+            prompt=prompt,
+            response_schema=PolicyComparisonOutput,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        llm_ms = _ms(t_llm)
+
+        parsed: PolicyComparisonOutput = res["parsed"]
+        rows = [row.model_dump() for row in parsed.rows]
+
+        status_counts: dict[str, int] = {
+            "match": 0,
+            "difference": 0,
+            "endorsement_override": 0,
+            "conflict": 0,
+            "only_in_a": 0,
+            "only_in_b": 0,
+        }
+        for row in rows:
+            st_key = row["status"]
+            status_counts[st_key] = status_counts.get(st_key, 0) + 1
+
+        # Guarantee top-level flags stay consistent with row statuses
+        has_override = bool(parsed.has_endorsement_override or status_counts["endorsement_override"] > 0)
+        has_conflict = bool(parsed.has_conflict or status_counts["conflict"] > 0)
+
+        timings = {
+            "embed_ms": 0.0,
+            "faiss_ms": fetch_ms,
+            "rerank_ms": 0.0,
+            "llm_ms": llm_ms,
+            "total_ms": _ms(t_start),
+        }
+        model_used = res["model"]
+        prompt_tokens = res.get("prompt_tokens", 0)
+        completion_tokens = res.get("completion_tokens", 0)
+        num_chunks_used = len(chunks_a) + len(chunks_b)
+
+        label = f"COMPARE: {doc_a} vs {doc_b}" + (f" [{focus.strip()}]" if focus and focus.strip() else "")
+        self._log({
+            "endpoint": endpoint,
+            "question": label,
+            "filter_doc_type": None,
+            "filter_document": f"{doc_a},{doc_b}",
+            **timings,
+            "model_used": model_used,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "num_chunks_used": num_chunks_used,
+            "top_rerank_score": None,
+            "is_refusal": False,
+        })
+
+        return {
+            "doc_a": doc_a,
+            "doc_a_type": doc_a_type,
+            "doc_a_chunks": len(chunks_a),
+            "doc_b": doc_b,
+            "doc_b_type": doc_b_type,
+            "doc_b_chunks": len(chunks_b),
+            "focus": (focus or "").strip() or None,
+            "executive_summary": parsed.executive_summary,
+            "relationship": parsed.relationship,
+            "has_endorsement_override": has_override,
+            "has_conflict": has_conflict,
+            "override_or_conflict_alerts": list(parsed.override_or_conflict_alerts),
+            "rows": rows,
+            "status_counts": status_counts,
+            "model": model_used,
+            "timings": timings,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
         }
 
     # ─── Persistence ──────────────────────────────────────────────────────────

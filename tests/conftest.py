@@ -60,14 +60,16 @@ class FakeReranker:
 
 
 class FakeLLM:
-    """Stand-in for GeminiLLM with the same generate/generate_stream contract."""
+    """Stand-in for GeminiLLM with generate / generate_stream / generate_structured."""
 
     def __init__(self, answer="The flood deductible is $2,500 (policy_home_standard_001, Page 1).",
-                 model="gemini-flash-latest", used_model=None):
+                 model="gemini-flash-latest", used_model=None, structured_response=None):
         self.model = model
         self.used_model = used_model or model
         self.answer = answer
+        self.structured_response = structured_response
         self.calls = 0
+        self.last_prompt = None
 
     def generate(self, question, chunks, temperature=0.1, max_tokens=2048):
         self.calls += 1
@@ -81,6 +83,22 @@ class FakeLLM:
             yield {"type": "token", "text": w + (" " if i < len(words) - 1 else "")}
         yield {"type": "done", "answer": self.answer, "model": self.used_model,
                "prompt_tokens": 120, "completion_tokens": 18}
+
+    def generate_structured(self, prompt, response_schema, temperature=0.1, max_tokens=4096):
+        self.calls += 1
+        self.last_prompt = prompt
+        obj = self.structured_response
+        if callable(obj):
+            obj = obj(prompt, response_schema)
+        if not isinstance(obj, response_schema):
+            obj = response_schema.model_validate(obj)
+        return {
+            "parsed": obj,
+            "raw_text": obj.model_dump_json(),
+            "model": self.used_model,
+            "prompt_tokens": 410,
+            "completion_tokens": 165,
+        }
 
 
 SAMPLE_CHUNKS = [

@@ -7,17 +7,26 @@ Fallback:      gemini-flash-lite-latest (auto-switch on 429 / 503 / quota errors
 """
 
 import os
+import re
 import time
 from collections.abc import Iterator
+from typing import TypeVar
 
 from google import genai
 from google.genai import types
+from pydantic import BaseModel
 
 from app.generation.prompt import build_answer_prompt
 
+T = TypeVar("T", bound=BaseModel)
+
 PRIMARY_MODEL = "gemini-flash-latest"
 FALLBACK_MODEL = "gemini-flash-lite-latest"
-_RETRYABLE_MARKERS = ("503", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "429", "timed out", "timeout")
+_RETRYABLE_MARKERS = (
+    "503", "504", "500", "429",
+    "UNAVAILABLE", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED", "INTERNAL",
+    "timed out", "timeout",
+)
 
 
 def _is_retryable(err: Exception) -> bool:
@@ -36,6 +45,27 @@ def _usage_tokens(response) -> tuple[int, int]:
     prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0
     completion_tokens = getattr(usage, "candidates_token_count", 0) or 0
     return int(prompt_tokens), int(completion_tokens)
+
+
+def _strip_json_fences(text: str) -> str:
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
+def _parse_structured_response(response, response_schema: type[T]) -> tuple[T, str]:
+    parsed = getattr(response, "parsed", None)
+    raw_text = (getattr(response, "text", None) or "").strip()
+    if isinstance(parsed, response_schema):
+        return parsed, raw_text or parsed.model_dump_json()
+    if isinstance(parsed, dict):
+        model_obj = response_schema.model_validate(parsed)
+        return model_obj, raw_text or model_obj.model_dump_json()
+    cleaned = _strip_json_fences(raw_text)
+    model_obj = response_schema.model_validate_json(cleaned)
+    return model_obj, raw_text
 
 
 class GeminiLLM:
@@ -183,3 +213,58 @@ class GeminiLLM:
                 "completion_tokens": completion_tokens,
             }
             return
+
+    def generate_structured(
+        self,
+        prompt: str,
+        response_schema: type[T],
+        temperature: float = 0.1,
+        max_tokens: int = 8192,
+    ) -> dict:
+        """
+        Generate a schema-validated Pydantic object using Gemini JSON mode
+        (`response_mime_type="application/json"` + `response_schema`).
+
+        Uses an 8192-token output budget so Gemini Flash thinking tokens and the
+        structured JSON response both fit without truncation. Reuses the same
+        fail-fast retry, 60s primary cooldown, and `gemini-flash-lite-latest` fallback.
+
+        Returns:
+            dict with keys: parsed (response_schema instance), raw_text,
+            model (actual model used), prompt_tokens, completion_tokens
+        """
+        config = types.GenerateContentConfig(
+            temperature=temperature,
+            max_output_tokens=max_tokens,
+            response_mime_type="application/json",
+            response_schema=response_schema,
+        )
+
+        models_to_try = self._ordered_models()
+        last_err: Exception | None = None
+        for attempt, used_model in enumerate(models_to_try):
+            is_last = attempt == len(models_to_try) - 1
+            try:
+                response = self._client.models.generate_content(
+                    model=used_model, contents=prompt, config=config,
+                )
+                parsed, raw_text = _parse_structured_response(response, response_schema)
+                prompt_tokens, completion_tokens = _usage_tokens(response)
+                return {
+                    "parsed": parsed,
+                    "raw_text": raw_text,
+                    "model": used_model,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                }
+            except Exception as e:
+                last_err = e
+                retryable = _is_retryable(e) or "json_invalid" in str(e) or "EOF while parsing" in str(e)
+                if is_last or not retryable:
+                    raise
+                self._mark_primary_cooldown(used_model)
+                print(
+                    f"  [Notice: {used_model} failed ({type(e).__name__}), "
+                    f"falling back to {models_to_try[attempt + 1]}]"
+                )
+        raise last_err if last_err is not None else RuntimeError("Structured generation failed")  # pragma: no cover

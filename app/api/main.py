@@ -8,6 +8,7 @@ Endpoints:
   POST /ask/stream   → ask a question (Server-Sent Events stream)
   GET  /metrics      → query observability metrics from SQLite telemetry
   GET  /documents/{document}/page/{page}?highlight=... → highlighted page PNG
+  POST /compare      → structured side-by-side policy/endorsement diff matrix
 
 Run with:
     uvicorn app.api.main:app --reload --port 8000
@@ -127,6 +128,33 @@ class HealthResponse(BaseModel):
     status: str
     num_documents: int
     num_chunks: int
+
+
+class CompareRequest(BaseModel):
+    doc_a: str
+    doc_b: str
+    focus: str | None = None
+
+
+class CompareResponse(BaseModel):
+    doc_a: str
+    doc_a_type: str
+    doc_a_chunks: int
+    doc_b: str
+    doc_b_type: str
+    doc_b_chunks: int
+    focus: str | None = None
+    executive_summary: str
+    relationship: str
+    has_endorsement_override: bool
+    has_conflict: bool
+    override_or_conflict_alerts: list[str]
+    rows: list[dict]
+    status_counts: dict[str, int]
+    model: str
+    timings: dict[str, float]
+    prompt_tokens: int
+    completion_tokens: int
 
 
 # ─── Endpoints ────────────────────────────────────────────────────────────────
@@ -342,3 +370,29 @@ def metrics(limit: int = Query(default=50, ge=1, le=1000)):
     if pipeline.telemetry is None:
         raise HTTPException(status_code=503, detail="Telemetry is disabled.")
     return pipeline.telemetry.get_summary_metrics(limit=limit)
+
+
+@app.post("/compare", response_model=CompareResponse)
+def compare_documents(request: CompareRequest):
+    """
+    Compare two indexed documents side-by-side (e.g., Base Policy vs. Endorsement,
+    or Standard vs. Premium tier) using Gemini structured JSON output.
+    Flags endorsement overrides and direct clause conflicts.
+    """
+    pipeline = get_pipeline()
+    _require_index(pipeline)
+
+    try:
+        return pipeline.compare_documents(
+            doc_a=request.doc_a,
+            doc_b=request.doc_b,
+            focus=request.focus,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e).strip("'\""))
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Comparison generation failed ({type(e).__name__}): {e}")

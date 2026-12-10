@@ -497,6 +497,97 @@ CUSTOM_CSS = """
         font-size: 0.98rem !important;
         min-height: 44px !important;
     }
+
+    /* ─── Step 3: Policy Diff Matrix Cards & Alert Banners ─── */
+    .diff-alert {
+        border-radius: 12px;
+        padding: 1rem 1.2rem;
+        margin: 0.75rem 0 1rem 0;
+        border: 1px solid #27272A;
+    }
+    .diff-alert.override {
+        background: rgba(245, 158, 11, 0.11);
+        border-color: rgba(245, 158, 11, 0.45);
+        border-left: 4px solid #F59E0B;
+    }
+    .diff-alert.conflict {
+        background: rgba(244, 63, 94, 0.11);
+        border-color: rgba(244, 63, 94, 0.45);
+        border-left: 4px solid #F43F5E;
+    }
+    .diff-alert-title {
+        font-size: 1rem;
+        font-weight: 700;
+        margin-bottom: 0.4rem;
+    }
+    .diff-alert ul {
+        margin: 0.25rem 0 0 1.2rem;
+        padding: 0;
+        font-size: 0.94rem;
+        line-height: 1.55;
+        color: #F4F4F5;
+    }
+    .diff-card {
+        background: #13131A;
+        border: 1px solid #27272A;
+        border-radius: 12px;
+        padding: 0.95rem 1.15rem;
+        margin-bottom: 0.55rem;
+    }
+    .diff-card-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        margin-bottom: 0.65rem;
+    }
+    .diff-dim {
+        font-size: 1.04rem;
+        font-weight: 700;
+        color: #FAFAFA;
+    }
+    .diff-cat {
+        font-size: 0.78rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: #A1A1AA;
+        margin-right: 0.55rem;
+    }
+    .diff-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 0.75rem;
+        margin-bottom: 0.65rem;
+    }
+    .diff-cell {
+        background: #0D0D12;
+        border: 1px solid #23232C;
+        border-radius: 9px;
+        padding: 0.7rem 0.85rem;
+    }
+    .diff-cell-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 0.78rem;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        color: #A1A1AA;
+        margin-bottom: 0.3rem;
+    }
+    .diff-cell-val {
+        font-size: 0.96rem;
+        color: #F4F4F5;
+        line-height: 1.45;
+    }
+    .diff-impact {
+        font-size: 0.89rem;
+        color: #D4D4D8;
+        padding-top: 0.5rem;
+        border-top: 1px solid #23232C;
+        line-height: 1.45;
+    }
 </style>
 """
 
@@ -674,5 +765,68 @@ def kpi_card_html(label: str, value: str, accent: str = "", sub: str = "") -> st
         f'  <div class="kpi-label">{html.escape(label)}</div>'
         f'  <div class="{cls}">{html.escape(value)}</div>'
         f'  {sub_html}'
+        '</div>'
+    )
+
+
+DIFF_STATUS_STYLES = {
+    "endorsement_override": ("rgba(245, 158, 11, 0.20)", "#FBBF24", "#F59E0B", "ENDORSEMENT OVERRIDE"),
+    "conflict": ("rgba(244, 63, 94, 0.20)", "#FB7185", "#F43F5E", "CLAUSE CONFLICT"),
+    "difference": ("rgba(99, 102, 241, 0.20)", "#A5B4FC", "#6366F1", "DIFFERENCE"),
+    "match": ("rgba(20, 184, 166, 0.18)", "#2DD4BF", "#14B8A6", "MATCH"),
+    "only_in_a": ("rgba(161, 161, 170, 0.18)", "#D4D4D8", "#71717A", "ONLY IN DOC A"),
+    "only_in_b": ("rgba(161, 161, 170, 0.18)", "#D4D4D8", "#71717A", "ONLY IN DOC B"),
+}
+
+
+def compare_alert_html(has_override: bool, has_conflict: bool, alerts: list[str]) -> str:
+    if not (has_override or has_conflict or alerts):
+        return ""
+    cls = "conflict" if has_conflict else "override"
+    color = "#FB7185" if has_conflict else "#FBBF24"
+    if has_conflict and has_override:
+        title = "⚠️ Endorsement Overrides & Clause Conflicts Detected"
+    elif has_conflict:
+        title = "🚨 Direct Clause Conflict Detected"
+    else:
+        title = "⚡ Endorsement Override Detected — Rider Terms Supersede Base Policy"
+    items = "".join(f"<li>{html.escape(a)}</li>" for a in alerts)
+    list_html = f"<ul>{items}</ul>" if items else ""
+    return (
+        f'<div class="diff-alert {cls}">'
+        f'  <div class="diff-alert-title" style="color:{color};">{title}</div>'
+        f'  {list_html}'
+        '</div>'
+    )
+
+
+def compare_row_card_html(row: dict, doc_a: str, doc_b: str) -> str:
+    status = row.get("status", "difference")
+    bg, fg, border_col, label = DIFF_STATUS_STYLES.get(status, DIFF_STATUS_STYLES["difference"])
+    cat = html.escape(str(row.get("category", "General")))
+    dim = html.escape(str(row.get("dimension", "")))
+    val_a = html.escape(str(row.get("doc_a_value", "Not specified")))
+    val_b = html.escape(str(row.get("doc_b_value", "Not specified")))
+    pg_a = f"p.{row['doc_a_page']}" if row.get("doc_a_page") else "—"
+    pg_b = f"p.{row['doc_b_page']}" if row.get("doc_b_page") else "—"
+    impact = html.escape(str(row.get("impact_note", "")))
+    badge = f'<span class="type-pill" style="background:{bg};color:{fg};">{label}</span>'
+    return (
+        f'<div class="diff-card" style="border-left: 4px solid {border_col};">'
+        '  <div class="diff-card-head">'
+        f'    <div><span class="diff-cat">{cat}</span><span class="diff-dim">{dim}</span></div>'
+        f'    {badge}'
+        '  </div>'
+        '  <div class="diff-grid">'
+        '    <div class="diff-cell">'
+        f'      <div class="diff-cell-head"><span>A: {html.escape(doc_a)}</span><span>{pg_a}</span></div>'
+        f'      <div class="diff-cell-val">{val_a}</div>'
+        '    </div>'
+        '    <div class="diff-cell">'
+        f'      <div class="diff-cell-head"><span>B: {html.escape(doc_b)}</span><span>{pg_b}</span></div>'
+        f'      <div class="diff-cell-val">{val_b}</div>'
+        '    </div>'
+        '  </div>'
+        f'  <div class="diff-impact"><b>Impact:</b> {impact}</div>'
         '</div>'
     )

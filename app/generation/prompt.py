@@ -56,3 +56,68 @@ def build_answer_prompt(question: str, chunks: list[dict]) -> str:
         context_block=context_block,
         question=question,
     )
+
+
+# ─── Step 3: Policy & Endorsement Comparison Prompt ───────────────────────────
+
+COMPARE_PROMPT_TEMPLATE = """You are ClauseIQ, a senior insurance underwriting analyst.
+Compare DOCUMENT A and DOCUMENT B side-by-side based ONLY on the provided excerpts.
+
+Rules you MUST follow:
+1. Ground every cell strictly in the provided text. Never invent figures, limits, or rules.
+2. If a clause or dimension is absent from one document, set its value to "Not specified", its page to null, and its quote to "".
+3. Choose the most accurate `status` for each row:
+   - "endorsement_override": One document is an endorsement/rider that modifies, supersedes, or imposes a separate deductible, payout cap, waiting period, or exclusion onto the base policy. Clearly explain which document governs in `impact_note`.
+   - "conflict": Both documents state contradictory rules/exclusions without explicit override language.
+   - "difference": Two peer policies (e.g. Standard vs. Premium, Basic vs. Comprehensive) offer different tiers, limits, deductibles, or durations.
+   - "match": Both documents state the same term or requirement.
+   - "only_in_a" / "only_in_b": A notable clause or exclusion appears in only one of the two documents.
+4. Cover all substantive dimensions found across both documents (coverage limits, deductibles, co-payments, waiting periods, claim filing deadlines, loss of use / perks, cancellation rules, and key exclusions).
+5. Put the most important rows (overrides, conflicts, and major financial differences) FIRST. Limit to the 8-12 most material dimensions and keep each value/note concise (1-2 short sentences).
+6. For `doc_a_quote` and `doc_b_quote`, copy a short verbatim phrase (<= 140 chars) directly from the cited page so the PDF viewer can highlight it.
+{focus_block}
+---
+DOCUMENT A: {doc_a} (type: {doc_a_type})
+{doc_a_block}
+---
+DOCUMENT B: {doc_b} (type: {doc_b_type})
+{doc_b_block}
+---
+
+Return a valid JSON object matching the required schema."""
+
+
+def _format_document_chunks(chunks: list[dict]) -> str:
+    lines = []
+    for chunk in chunks:
+        page = chunk.get("page", "?")
+        text = chunk.get("text", "").strip()
+        lines.append(f"[Page {page}]\n{text}")
+    return "\n\n".join(lines)
+
+
+def build_compare_prompt(
+    doc_a: str,
+    doc_a_type: str,
+    chunks_a: list[dict],
+    doc_b: str,
+    doc_b_type: str,
+    chunks_b: list[dict],
+    focus: str | None = None,
+) -> str:
+    """Build the structured JSON comparison prompt for two indexed documents."""
+    focus_clean = (focus or "").strip()
+    focus_block = (
+        f"7. FOCUS PRIORITY: Pay special attention to '{focus_clean}', while still flagging any related overrides or exclusions.\n"
+        if focus_clean
+        else ""
+    )
+    return COMPARE_PROMPT_TEMPLATE.format(
+        doc_a=doc_a,
+        doc_a_type=doc_a_type,
+        doc_a_block=_format_document_chunks(chunks_a),
+        doc_b=doc_b,
+        doc_b_type=doc_b_type,
+        doc_b_block=_format_document_chunks(chunks_b),
+        focus_block=focus_block,
+    )
