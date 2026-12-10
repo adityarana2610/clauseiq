@@ -16,8 +16,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from app.generation.prompt import build_compare_prompt
-from app.generation.schemas import PolicyComparisonOutput
+from app.generation.prompt import build_claim_check_prompt, build_compare_prompt
+from app.generation.schemas import ClaimEligibilityOutput, PolicyComparisonOutput
 from app.ingestion.pdf_parser import extract_all_pdfs, extract_pages
 from app.ingestion.cleaner import clean_pages
 from app.ingestion.chunker import chunk_pages
@@ -30,6 +30,8 @@ load_dotenv()
 
 NO_CONTEXT_ANSWER = "I cannot find any relevant information in the provided documents."
 DEFAULT_TELEMETRY_DB = os.getenv("TELEMETRY_DB_PATH", "data/telemetry.db")
+CLAIM_DOC_TYPES = ("policy", "endorsement", "exclusion", "claim")
+DEFAULT_CLAIM_QUOTAS = {"policy": 3, "endorsement": 2, "exclusion": 2, "claim": 2}
 
 
 def _ms(start: float) -> float:
@@ -535,6 +537,188 @@ class RAGPipeline:
             "timings": timings,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
+        }
+
+    # ─── Step 4: Grouped Retrieval & Claim Coverage Eligibility Checker ───────
+
+    def retrieve_grouped_by_doc_type(
+        self,
+        query: str,
+        policy_document: str | None = None,
+        endorsement_documents: list[str] | None = None,
+        quotas: dict[str, int] | None = None,
+        candidates_per_type: int = 8,
+    ) -> tuple[dict[str, list[dict]], list[dict], dict]:
+        """
+        Retrieve and rerank chunks grouped across all 4 insurance doc_types
+        (`policy`, `endorsement`, `exclusion`, `claim`) so exclusions, waiting
+        periods, and claim filing deadlines are always audited alongside base
+        policy clauses.
+
+        Returns:
+            (grouped_dict, flat_chunks_ordered, timings_dict)
+        """
+        quotas = {**DEFAULT_CLAIM_QUOTAS, **(quotas or {})}
+        policy_doc = (policy_document or "").strip() or None
+        endorse_docs = [d.strip() for d in (endorsement_documents or []) if d and d.strip()]
+
+        if policy_doc and not self.vector_store.get_document_chunks(policy_doc, max_chunks=1):
+            raise KeyError(f"Policy document '{policy_doc}' not found in the index.")
+        for edoc in endorse_docs:
+            if not self.vector_store.get_document_chunks(edoc, max_chunks=1):
+                raise KeyError(f"Endorsement document '{edoc}' not found in the index.")
+
+        t0 = time.perf_counter()
+        query_embedding = self.embedder.embed_query(query)
+        embed_ms = _ms(t0)
+
+        t1 = time.perf_counter()
+        raw_by_type: dict[str, list[dict]] = {}
+        for dt in CLAIM_DOC_TYPES:
+            limit = quotas.get(dt, 0)
+            if limit <= 0:
+                raw_by_type[dt] = []
+                continue
+            fetch_k = max(candidates_per_type, limit * 2)
+            if dt == "policy" and policy_doc:
+                raw_by_type[dt] = self.vector_store.search(
+                    query_embedding, top_k=fetch_k, filter_document=policy_doc,
+                )
+            elif dt == "endorsement" and endorse_docs:
+                picked: list[dict] = []
+                for edoc in endorse_docs:
+                    picked.extend(
+                        self.vector_store.search(
+                            query_embedding, top_k=max(3, limit), filter_document=edoc,
+                        )
+                    )
+                raw_by_type[dt] = picked
+            else:
+                raw_by_type[dt] = self.vector_store.search(
+                    query_embedding, top_k=fetch_k, filter_doc_type=dt,
+                )
+        faiss_ms = _ms(t1)
+
+        # Single batched Cross-Encoder rerank pass across all unique candidates
+        rerank_ms = 0.0
+        unique_candidates: list[dict] = []
+        seen_keys: set[tuple] = set()
+        for dt in CLAIM_DOC_TYPES:
+            for c in raw_by_type[dt]:
+                key = (c.get("chunk_id") or c["document"], c["page"], c["text"][:40])
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    unique_candidates.append(c)
+
+        score_map: dict[tuple, float] = {}
+        if self.use_reranker and self.reranker and unique_candidates:
+            t2 = time.perf_counter()
+            reranked = self.reranker.rerank(
+                query, unique_candidates, top_k=len(unique_candidates),
+            )
+            rerank_ms = _ms(t2)
+            for c in reranked:
+                key = (c.get("chunk_id") or c["document"], c["page"], c["text"][:40])
+                score_map[key] = float(c["rerank_score"])
+
+        grouped: dict[str, list[dict]] = {}
+        flat_chunks: list[dict] = []
+        for dt in CLAIM_DOC_TYPES:
+            bucket: list[dict] = []
+            bucket_seen: set[tuple] = set()
+            for c in raw_by_type[dt]:
+                key = (c.get("chunk_id") or c["document"], c["page"], c["text"][:40])
+                if key in bucket_seen:
+                    continue
+                bucket_seen.add(key)
+                enriched = {**c, "rerank_score": score_map[key]} if key in score_map else dict(c)
+                bucket.append(enriched)
+            if score_map:
+                bucket.sort(key=lambda x: x.get("rerank_score", -1e9), reverse=True)
+            selected = bucket[: quotas.get(dt, 0)]
+            grouped[dt] = selected
+            flat_chunks.extend(selected)
+
+        return grouped, flat_chunks, {"embed_ms": embed_ms, "faiss_ms": faiss_ms, "rerank_ms": rerank_ms}
+
+    def check_claim(
+        self,
+        claim_scenario: str,
+        policy_document: str | None = None,
+        endorsement_documents: list[str] | None = None,
+        temperature: float = 0.1,
+        max_tokens: int = 8192,
+        endpoint: str = "/check-claim",
+    ) -> dict:
+        """
+        Evaluate a claim scenario across grouped policy, endorsement, exclusion,
+        and claims-procedure clauses, returning a structured Pydantic verdict.
+        """
+        scenario = (claim_scenario or "").strip()
+        if not scenario:
+            raise ValueError("Claim scenario cannot be empty.")
+
+        t_start = time.perf_counter()
+        grouped, flat_chunks, retr_timings = self.retrieve_grouped_by_doc_type(
+            query=scenario,
+            policy_document=policy_document,
+            endorsement_documents=endorsement_documents,
+        )
+        if not flat_chunks:
+            raise ValueError("No relevant policy clauses found in the index.")
+
+        self._require_llm()
+        prompt = build_claim_check_prompt(
+            claim_scenario=scenario,
+            grouped_chunks=grouped,
+            policy_document=policy_document,
+            endorsement_documents=endorsement_documents,
+        )
+
+        t_llm = time.perf_counter()
+        res = self.llm.generate_structured(
+            prompt=prompt,
+            response_schema=ClaimEligibilityOutput,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        llm_ms = _ms(t_llm)
+
+        parsed: ClaimEligibilityOutput = res["parsed"]
+        timings = {**retr_timings, "llm_ms": llm_ms, "total_ms": _ms(t_start)}
+        model_used = res["model"]
+        prompt_tokens = res.get("prompt_tokens", 0)
+        completion_tokens = res.get("completion_tokens", 0)
+
+        rerank_scores = [c["rerank_score"] for c in flat_chunks if "rerank_score" in c]
+        top_rerank = max(rerank_scores) if rerank_scores else None
+        counts_by_type = {dt: len(grouped.get(dt, [])) for dt in CLAIM_DOC_TYPES}
+
+        self._log({
+            "endpoint": endpoint,
+            "question": f"CLAIM [{parsed.verdict}]: {scenario[:160]}",
+            "filter_doc_type": "grouped",
+            "filter_document": (policy_document or "").strip() or None,
+            **timings,
+            "model_used": model_used,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "num_chunks_used": len(flat_chunks),
+            "top_rerank_score": top_rerank,
+            "is_refusal": False,
+        })
+
+        return {
+            **parsed.model_dump(),
+            "claim_scenario": scenario,
+            "retrieved_counts_by_type": counts_by_type,
+            "sources": self._sources(flat_chunks, scenario),
+            "model": model_used,
+            "timings": timings,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "top_rerank_score": top_rerank,
+            "num_chunks_used": len(flat_chunks),
         }
 
     # ─── Persistence ──────────────────────────────────────────────────────────

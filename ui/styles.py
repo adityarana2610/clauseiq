@@ -45,11 +45,27 @@ CUSTOM_CSS = """
         border-bottom: 1px solid #1E1E24;
     }
 
-    /* ─── Wider, Readable Sidebar Rail ─── */
+    /* ─── Wider, Readable Sidebar Rail (collapses cleanly to 0px) ─── */
     section[data-testid="stSidebar"] {
         background-color: #101014 !important;
         border-right: 1px solid #27272A;
+        transition: width 0.2s ease, min-width 0.2s ease;
+    }
+    section[data-testid="stSidebar"][aria-expanded="true"] {
         min-width: 280px !important;
+        max-width: 310px !important;
+    }
+    section[data-testid="stSidebar"][aria-expanded="false"] {
+        min-width: 0px !important;
+        width: 0px !important;
+        border-right: none !important;
+    }
+    section[data-testid="stMain"],
+    [data-testid="stAppViewContainer"] > .main {
+        flex: 1 1 auto !important;
+        width: 100% !important;
+        min-width: 0 !important;
+        transition: margin 0.2s ease, padding 0.2s ease;
     }
     section[data-testid="stSidebar"] > div {
         padding-top: 1.2rem;
@@ -588,6 +604,93 @@ CUSTOM_CSS = """
         border-top: 1px solid #23232C;
         line-height: 1.45;
     }
+
+    /* ─── Step 4: Claim Eligibility Verdict & Reasoning Cards ─── */
+    .verdict-banner {
+        border-radius: 14px;
+        padding: 1.2rem 1.35rem;
+        margin: 0.75rem 0 0.85rem 0;
+        border: 1px solid #27272A;
+    }
+    .verdict-banner.covered {
+        background: linear-gradient(135deg, rgba(20, 184, 166, 0.14) 0%, #111516 100%);
+        border-color: rgba(20, 184, 166, 0.45);
+        border-left: 5px solid #14B8A6;
+    }
+    .verdict-banner.excluded {
+        background: linear-gradient(135deg, rgba(244, 63, 94, 0.14) 0%, #161114 100%);
+        border-color: rgba(244, 63, 94, 0.45);
+        border-left: 5px solid #F43F5E;
+    }
+    .verdict-banner.conditional {
+        background: linear-gradient(135deg, rgba(245, 158, 11, 0.14) 0%, #161410 100%);
+        border-color: rgba(245, 158, 11, 0.45);
+        border-left: 5px solid #F59E0B;
+    }
+    .verdict-top {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        margin-bottom: 0.65rem;
+    }
+    .verdict-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        font-size: 1.05rem;
+        font-weight: 800;
+        letter-spacing: 0.04em;
+        padding: 0.35rem 0.9rem;
+        border-radius: 999px;
+        text-transform: uppercase;
+    }
+    .verdict-rationale {
+        font-size: 1rem;
+        line-height: 1.55;
+        color: #F4F4F5;
+        margin-bottom: 0.6rem;
+    }
+    .verdict-math {
+        font-size: 0.9rem;
+        color: #D4D4D8;
+        background: rgba(9, 9, 11, 0.55);
+        border: 1px solid #27272A;
+        border-radius: 9px;
+        padding: 0.6rem 0.85rem;
+        margin-top: 0.4rem;
+    }
+    .audit-chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.45rem;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.78rem;
+        color: #D4D4D8;
+    }
+    .audit-chip {
+        background: #18181F;
+        border: 1px solid #2E2E36;
+        padding: 0.2rem 0.55rem;
+        border-radius: 7px;
+    }
+    .reason-card {
+        background: #13131A;
+        border: 1px solid #27272A;
+        border-left: 4px solid #14B8A6;
+        border-radius: 11px;
+        padding: 0.85rem 1rem;
+        margin-bottom: 0.45rem;
+    }
+    .excl-card {
+        background: rgba(244, 63, 94, 0.08);
+        border: 1px solid rgba(244, 63, 94, 0.38);
+        border-left: 4px solid #F43F5E;
+        border-radius: 11px;
+        padding: 0.85rem 1rem;
+        margin-bottom: 0.45rem;
+    }
 </style>
 """
 
@@ -828,5 +931,103 @@ def compare_row_card_html(row: dict, doc_a: str, doc_b: str) -> str:
         '    </div>'
         '  </div>'
         f'  <div class="diff-impact"><b>Impact:</b> {impact}</div>'
+        '</div>'
+    )
+
+
+VERDICT_STYLES = {
+    "Covered": ("covered", "rgba(20, 184, 166, 0.22)", "#2DD4BF", "✅ COVERED"),
+    "Excluded": ("excluded", "rgba(244, 63, 94, 0.22)", "#FB7185", "🛑 EXCLUDED"),
+    "Conditional": ("conditional", "rgba(245, 158, 11, 0.22)", "#FBBF24", "⚠️ CONDITIONAL"),
+}
+
+STEP_TYPE_LABELS = {
+    "base_coverage": ("rgba(99, 102, 241, 0.18)", "#A5B4FC", "#6366F1", "BASE COVERAGE"),
+    "endorsement_check": ("rgba(245, 158, 11, 0.18)", "#FBBF24", "#F59E0B", "ENDORSEMENT"),
+    "waiting_period": ("rgba(168, 85, 247, 0.18)", "#D8B4FE", "#A855F7", "WAITING PERIOD"),
+    "exclusion_audit": ("rgba(244, 63, 94, 0.18)", "#FB7185", "#F43F5E", "EXCLUSION AUDIT"),
+    "financial_terms": ("rgba(20, 184, 166, 0.18)", "#2DD4BF", "#14B8A6", "FINANCIAL TERMS"),
+    "filing_requirements": ("rgba(14, 165, 233, 0.18)", "#7DD3FC", "#0EA5E9", "FILING RULES"),
+}
+
+EXCLUSION_SEV_STYLES = {
+    "blocks_entire_claim": ("rgba(244, 63, 94, 0.24)", "#FB7185", "BLOCKS ENTIRE CLAIM"),
+    "blocks_partial_items": ("rgba(245, 158, 11, 0.24)", "#FBBF24", "BLOCKS PARTIAL ITEMS"),
+    "potential_watchout": ("rgba(161, 161, 170, 0.22)", "#E4E4E7", "WATCHOUT"),
+}
+
+
+def verdict_banner_html(result: dict) -> str:
+    verdict = result.get("verdict", "Conditional")
+    cls, pill_bg, pill_fg, label = VERDICT_STYLES.get(verdict, VERDICT_STYLES["Conditional"])
+    rationale = html.escape(str(result.get("verdict_rationale", "")))
+    policy = html.escape(str(result.get("applicable_policy", "Unspecified")))
+    endorsements = result.get("applicable_endorsements") or []
+    endorse_txt = ", ".join(html.escape(str(e)) for e in endorsements) if endorsements else "None applied"
+    math_note = html.escape(str(result.get("estimated_net_payout_note", "")))
+
+    counts = result.get("retrieved_counts_by_type") or {}
+    audit_html = (
+        '<div class="audit-chips">'
+        f'  <span class="audit-chip">Policy: {counts.get("policy", 0)}</span>'
+        f'  <span class="audit-chip">Endorsement: {counts.get("endorsement", 0)}</span>'
+        f'  <span class="audit-chip">Exclusion: {counts.get("exclusion", 0)}</span>'
+        f'  <span class="audit-chip">Claim Rules: {counts.get("claim", 0)}</span>'
+        '</div>'
+    )
+    math_html = f'<div class="verdict-math"><b>💰 Payout Estimate:</b> {math_note}</div>' if math_note else ""
+    return (
+        f'<div class="verdict-banner {cls}">'
+        '  <div class="verdict-top">'
+        f'    <span class="verdict-pill" style="background:{pill_bg};color:{pill_fg};">{label}</span>'
+        f'    {audit_html}'
+        '  </div>'
+        f'  <div class="verdict-rationale">{rationale}</div>'
+        f'  <div style="font-size:0.86rem;color:#A1A1AA;"><b>Policy:</b> {policy} &nbsp;·&nbsp; <b>Endorsements:</b> {endorse_txt}</div>'
+        f'  {math_html}'
+        '</div>'
+    )
+
+
+def exclusion_card_html(excl: dict) -> str:
+    name = html.escape(str(excl.get("exclusion_name", "Exclusion")))
+    sev = excl.get("severity", "blocks_partial_items")
+    bg, fg, sev_label = EXCLUSION_SEV_STYLES.get(sev, EXCLUSION_SEV_STYLES["blocks_partial_items"])
+    doc = html.escape(str(excl.get("document", "")))
+    page = excl.get("page", 1)
+    quote = html.escape(str(excl.get("quote", "")))
+    expl = html.escape(str(excl.get("explanation", "")))
+    quote_html = f'<span class="source-snippet">“{quote}”</span>' if quote else ""
+    return (
+        '<div class="excl-card">'
+        '  <div class="diff-card-head" style="margin-bottom:0.35rem;">'
+        f'    <span class="diff-dim">🚫 {name}</span>'
+        f'    <span class="type-pill" style="background:{bg};color:{fg};">{sev_label}</span>'
+        '  </div>'
+        f'  <div style="font-size:0.93rem;color:#F4F4F5;line-height:1.45;">{expl}</div>'
+        f'  {quote_html}'
+        f'  <div style="margin-top:0.4rem;font-family:monospace;font-size:0.80rem;color:#A1A1AA;">📄 {doc} · Page {page}</div>'
+        '</div>'
+    )
+
+
+def reasoning_step_card_html(idx: int, step: dict) -> str:
+    st_type = step.get("step_type", "base_coverage")
+    bg, fg, border_col, label = STEP_TYPE_LABELS.get(st_type, STEP_TYPE_LABELS["base_coverage"])
+    title = html.escape(str(step.get("title", "")))
+    finding = html.escape(str(step.get("finding", "")))
+    doc = html.escape(str(step.get("document", "")))
+    page = step.get("page", 1)
+    quote = html.escape(str(step.get("quote", "")))
+    quote_html = f'<span class="source-snippet">“{quote}”</span>' if quote else ""
+    return (
+        f'<div class="reason-card" style="border-left-color:{border_col};">'
+        '  <div class="diff-card-head" style="margin-bottom:0.35rem;">'
+        f'    <span><span class="type-pill" style="background:{bg};color:{fg};margin-right:0.5rem;">{idx}. {label}</span>'
+        f'    <span class="diff-dim">{title}</span></span>'
+        f'    <span style="font-family:monospace;font-size:0.82rem;color:#A1A1AA;">{doc} · p.{page}</span>'
+        '  </div>'
+        f'  <div style="font-size:0.94rem;color:#F4F4F5;line-height:1.5;">{finding}</div>'
+        f'  {quote_html}'
         '</div>'
     )

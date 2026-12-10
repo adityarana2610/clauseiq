@@ -121,3 +121,81 @@ def build_compare_prompt(
         doc_b_block=_format_document_chunks(chunks_b),
         focus_block=focus_block,
     )
+
+
+# ─── Step 4: Claim Coverage Eligibility Prompt ────────────────────────────────
+
+CLAIM_CHECK_PROMPT_TEMPLATE = """You are ClauseIQ, a senior insurance claims adjudicator.
+Evaluate the CLAIM SCENARIO below strictly against the retrieved policy, endorsement,
+exclusion, and claims-procedure clauses.
+
+Rules you MUST follow:
+1. Ground every determination strictly in the provided excerpts. Never invent coverage, limits, or rules.
+2. Check ALL FOUR groups carefully:
+   - Base Policy clauses: verify peril coverage, tier limits, deductibles, co-payments, sub-limits.
+   - Endorsements / Riders: check if an endorsement is required or attached, and apply any separate endorsement deductible, payout cap, waiting period, or endorsement-specific exclusions (e.g. flood exclusions for exterior property or additional living expenses).
+   - Exclusion Schedules: ALWAYS audit universal exclusions AND high-risk exclusions. Note applicability thresholds stated in the documents (e.g. policies with limits under $250,000 vs. over $250,000, toxic mold even after a covered water loss, pest infestations, wear & tear, cosmetic damage, war, cyber, terrorism).
+   - Claims Procedure Manuals: verify initial notice deadlines (e.g. 24 hours vs. 72 hours), filing windows, and required forms.
+3. Choose the exact `verdict`:
+   - "Excluded": The core peril/loss is barred by an applicable exclusion, explicitly not covered by the policy/tier, or clearly violates a mandatory waiting period.
+   - "Conditional": Core coverage exists or may exist, BUT (a) some claimed sub-items are excluded while others are covered, OR (b) required prerequisites (such as whether an endorsement was purchased, whether a waiting period has elapsed, or whether notice deadlines were met) are unstated and require adjuster verification.
+   - "Covered": The claimed loss is clearly covered, all stated waiting periods and conditions are satisfied, and no exclusion blocks any part of the claim.
+4. If the scenario provides dollar amounts, show clear deductible and payout-cap math in `estimated_net_payout_note` (separating covered vs. excluded items).
+5. Keep `clause_reasoning` focused (4-8 concise steps) and copy exact `document` identifiers, 1-indexed `page` numbers, and short verbatim `quote` snippets (<= 140 chars) from the excerpts so the PDF viewer can highlight them.
+{scope_block}
+---
+CLAIM SCENARIO:
+{claim_scenario}
+---
+=== [1] BASE POLICY CLAUSES ===
+{policy_block}
+
+=== [2] ENDORSEMENTS & RIDERS ===
+{endorsement_block}
+
+=== [3] EXCLUSION SCHEDULES (MUST AUDIT) ===
+{exclusion_block}
+
+=== [4] CLAIMS PROCEDURE & FILING TIMELINES ===
+{claim_block}
+---
+
+Return a valid JSON object matching the required schema."""
+
+
+def _format_grouped_section(chunks: list[dict]) -> str:
+    if not chunks:
+        return "(No indexed clauses retrieved for this category.)"
+    lines = []
+    for i, c in enumerate(chunks, 1):
+        doc = c.get("document", "unknown")
+        page = c.get("page", "?")
+        lines.append(f"[{i}. {doc} — Page {page}]\n{c.get('text', '').strip()}")
+    return "\n\n".join(lines)
+
+
+def build_claim_check_prompt(
+    claim_scenario: str,
+    grouped_chunks: dict[str, list[dict]],
+    policy_document: str | None = None,
+    endorsement_documents: list[str] | None = None,
+) -> str:
+    """Build the structured JSON adjudication prompt from grouped doc_type evidence."""
+    scope_lines = []
+    if policy_document:
+        scope_lines.append(f"- User selected base policy: {policy_document}")
+    if endorsement_documents:
+        scope_lines.append(f"- User indicated attached endorsement(s): {', '.join(endorsement_documents)}")
+    scope_block = (
+        "\nSELECTED POLICY CONTEXT:\n" + "\n".join(scope_lines) + "\n"
+        if scope_lines
+        else ""
+    )
+    return CLAIM_CHECK_PROMPT_TEMPLATE.format(
+        scope_block=scope_block,
+        claim_scenario=claim_scenario.strip(),
+        policy_block=_format_grouped_section(grouped_chunks.get("policy", [])),
+        endorsement_block=_format_grouped_section(grouped_chunks.get("endorsement", [])),
+        exclusion_block=_format_grouped_section(grouped_chunks.get("exclusion", [])),
+        claim_block=_format_grouped_section(grouped_chunks.get("claim", [])),
+    )

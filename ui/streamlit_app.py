@@ -33,13 +33,16 @@ from styles import (  # noqa: E402
     compare_row_card_html,
     corpus_breakdown_html,
     doc_type_badge_html,
+    exclusion_card_html,
     hero_header_html,
     kb_doc_row_html,
     kpi_card_html,
+    reasoning_step_card_html,
     source_card_html,
     status_pill_html,
     telemetry_strip_html,
     user_bubble_html,
+    verdict_banner_html,
 )
 
 # ─── Config ───────────────────────────────────────────────────────────────────
@@ -71,6 +74,41 @@ COMPARE_PRESETS = [
         "policy_motor_comprehensive_002",
     ),
 ]
+CLAIM_PRESETS = [
+    (
+        "CONDITIONAL · FLOOD + MOLD",
+        "Flood structural damage + mold + hotel",
+        (
+            "Policyholder with the Premium Homeowners Policy and Flood Endorsement purchased "
+            "45 days ago experienced basement flooding causing $35,000 in structural wall repairs, "
+            "$12,000 in toxic mold remediation, and $3,000 in temporary hotel accommodation. "
+            "Reported within 24 hours."
+        ),
+        "policy_home_premium_002",
+        ["endorsement_flood_addon_001"],
+    ),
+    (
+        "EXCLUDED · PEST INFESTATION",
+        "Termite & rodent beam damage",
+        (
+            "Standard Homeowners policyholder discovered $18,000 of structural beam damage in the "
+            "attic caused by termites and rodents, and reported the loss 5 days after discovery."
+        ),
+        "policy_home_standard_001",
+        [],
+    ),
+    (
+        "COVERED · COMPREHENSIVE AUTO",
+        "Collision + glass + towing + rental",
+        (
+            "Comprehensive Auto policyholder slid into a guard rail during a rainstorm causing "
+            "$6,500 in body collision damage, a cracked windshield ($450), a $180 towing bill, "
+            "and needs a rental car for 10 days at $55/day. Reported within 12 hours."
+        ),
+        "policy_motor_comprehensive_002",
+        [],
+    ),
+]
 
 # Bypass system HTTP proxies for local backend calls (avoids VPN/proxy interference on Windows)
 _http = requests.Session()
@@ -100,6 +138,8 @@ def _init_state() -> None:
         "compare_doc_b": None,
         "compare_result": None,       # response dict from POST /compare
         "compare_preview": None,      # {document, page, source_page, quote}
+        "claim_result": None,         # response dict from POST /check-claim
+        "claim_preview": None,        # {document, page, source_page, quote}
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -249,6 +289,32 @@ def _close_compare_pdf() -> None:
     st.session_state.compare_preview = None
 
 
+def _apply_claim_preset(scenario: str, policy_doc: str, endorse_docs: list[str], valid_policies: list[str], valid_endorse: list[str]) -> None:
+    st.session_state.claim_scenario_input = scenario
+    st.session_state.claim_policy_sel = policy_doc if policy_doc in valid_policies else "Auto-detect"
+    st.session_state.claim_endorse_ms = [e for e in endorse_docs if e in valid_endorse]
+    st.session_state.claim_preview = None
+
+
+def _open_claim_pdf(document: str, page: int, quote: str) -> None:
+    st.session_state.claim_preview = {
+        "document": document,
+        "page": int(page),
+        "source_page": int(page),
+        "quote": quote or "",
+    }
+
+
+def _shift_claim_page(delta: int) -> None:
+    prev = st.session_state.get("claim_preview")
+    if prev:
+        prev["page"] = max(1, prev["page"] + delta)
+
+
+def _close_claim_pdf() -> None:
+    st.session_state.claim_preview = None
+
+
 # ─── Sidebar Rail (Zone 1) ────────────────────────────────────────────────────
 
 backend_ok, health_data, health_err = fetch_health()
@@ -286,6 +352,14 @@ with st.sidebar:
         args=("compare",),
         width="stretch",
         key="nav_compare",
+    )
+    st.button(
+        "🛡️  Claim Checker",
+        type="primary" if st.session_state.nav == "claim" else "secondary",
+        on_click=_set_nav,
+        args=("claim",),
+        width="stretch",
+        key="nav_claim",
     )
     st.button(
         "📊  Observability",
@@ -941,6 +1015,245 @@ elif st.session_state.nav == "compare":
                     except Exception as e:
                         st.error(f"Could not render page: {e}")
                         st.button("✖ Close", on_click=_close_compare_pdf, key="cmp_pdf_err_close")
+
+
+# ─── Main View: Claim Coverage Eligibility Checker (Step 4) ──────────────────
+
+elif st.session_state.nav == "claim":
+    st.markdown(
+        '<div class="hero-bar">'
+        '  <div>'
+        '    <div class="hero-title">🛡️ Structured Claim Eligibility Checker</div>'
+        '    <div class="hero-sub">Grouped retrieval across Base Policies, Endorsements, Exclusion Schedules &amp; Claims Manuals — guarantees exclusions and waiting periods are always audited.</div>'
+        '  </div>'
+        '  <div class="pipeline-flow">'
+        '    <span class="flow-node">4-Bucket Retrieval</span><span class="flow-arrow">→</span>'
+        '    <span class="flow-node">Cross-Encoder</span><span class="flow-arrow">→</span>'
+        '    <span class="flow-node teal">Verdict Schema</span>'
+        '  </div>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    policy_docs = sorted({d["document"] for d in indexed_docs if d.get("doc_type") == "policy"})
+    endorse_docs = sorted({d["document"] for d in indexed_docs if d.get("doc_type") == "endorsement"})
+
+    if not indexed_docs:
+        st.info("Index insurance policy PDFs in the Workspace to run claim eligibility checks.")
+    else:
+        st.markdown("**Quick Claim Scenarios**")
+        cp_cols = st.columns(len(CLAIM_PRESETS), gap="medium")
+        for idx, (tag, title, scen, p_doc, e_docs) in enumerate(CLAIM_PRESETS):
+            with cp_cols[idx]:
+                with st.container(border=True):
+                    st.markdown(f'<span class="scenario-tag">{tag}</span>', unsafe_allow_html=True)
+                    st.markdown(f"**{title}**")
+                    st.button(
+                        "Load scenario →",
+                        key=f"claim_preset_{idx}",
+                        on_click=_apply_claim_preset,
+                        args=(scen, p_doc, e_docs, policy_docs, endorse_docs),
+                        width="stretch",
+                    )
+        st.write("")
+
+        # Initialize widget keys cleanly
+        if "claim_scenario_input" not in st.session_state:
+            st.session_state.claim_scenario_input = ""
+        if "claim_policy_sel" not in st.session_state:
+            st.session_state.claim_policy_sel = "Auto-detect"
+        if "claim_endorse_ms" not in st.session_state:
+            st.session_state.claim_endorse_ms = []
+
+        scenario_text = st.text_area(
+            "Describe the claim incident (peril, damage breakdown, dollar amounts, days since purchase, notice timing):",
+            height=115,
+            placeholder="e.g. Basement flooded 45 days after buying Flood Endorsement causing $35,000 structural damage and $12,000 mold remediation...",
+            key="claim_scenario_input",
+        )
+
+        opt1, opt2, opt3 = st.columns([1.4, 1.8, 1.0], gap="medium")
+        with opt1:
+            selected_policy = st.selectbox(
+                "Base Policy (optional)",
+                ["Auto-detect"] + policy_docs,
+                key="claim_policy_sel",
+            )
+        with opt2:
+            selected_endorsements = st.multiselect(
+                "Attached Endorsements (optional)",
+                endorse_docs,
+                key="claim_endorse_ms",
+                placeholder="Auto-detect across all endorsements",
+            )
+        with opt3:
+            st.write("")
+            st.write("")
+            run_claim = st.button(
+                "🛡️ Evaluate Claim",
+                type="primary",
+                width="stretch",
+                key="claim_run_btn",
+            )
+
+        if run_claim:
+            if not scenario_text.strip():
+                st.warning("Please enter a claim scenario to evaluate.")
+            else:
+                st.session_state.claim_preview = None
+                with st.spinner("Auditing policies, endorsements, exclusions & claim timelines..."):
+                    try:
+                        resp = _http.post(
+                            f"{API_URL}/check-claim",
+                            json={
+                                "claim_scenario": scenario_text.strip(),
+                                "policy_document": None if selected_policy == "Auto-detect" else selected_policy,
+                                "endorsement_documents": selected_endorsements or None,
+                            },
+                            timeout=120,
+                        )
+                        if resp.status_code == 200:
+                            st.session_state.claim_result = resp.json()
+                        else:
+                            try:
+                                detail = resp.json().get("detail", resp.text)
+                            except ValueError:
+                                detail = resp.text
+                            st.error(f"Claim check failed: {detail}")
+                    except requests.exceptions.ConnectionError as e:
+                        st.error(f"Connection to backend failed ({type(e).__name__}): {e}")
+                    except Exception as e:
+                        st.error(f"Unexpected error: {e}")
+
+        # Render Claim Eligibility Verdict
+        cl_res = st.session_state.get("claim_result")
+        if cl_res:
+            st.divider()
+            st.markdown(verdict_banner_html(cl_res), unsafe_allow_html=True)
+            st.markdown(telemetry_strip_html(cl_res), unsafe_allow_html=True)
+
+            wp = cl_res.get("waiting_period_check") or {}
+            wp_status = str(wp.get("status", "not_applicable")).replace("_", " ").title()
+            wp_accent = "teal" if wp.get("status") == "satisfied" else ("amber" if wp.get("applicable") else "")
+            verdict_accent = (
+                "teal" if cl_res.get("verdict") == "Covered"
+                else ("amber" if cl_res.get("verdict") == "Conditional" else "")
+            )
+
+            ck1, ck2, ck3, ck4 = st.columns(4, gap="medium")
+            ck1.markdown(
+                kpi_card_html("Verdict", str(cl_res.get("verdict", "—")), verdict_accent),
+                unsafe_allow_html=True,
+            )
+            ck2.markdown(
+                kpi_card_html("Deductible", str(cl_res.get("deductible", "—")), "amber"),
+                unsafe_allow_html=True,
+            )
+            ck3.markdown(
+                kpi_card_html("Payout Cap", str(cl_res.get("payout_cap", "—")), "indigo"),
+                unsafe_allow_html=True,
+            )
+            ck4.markdown(
+                kpi_card_html(
+                    "Waiting Period",
+                    wp_status,
+                    wp_accent,
+                    str(wp.get("period_required", "")),
+                ),
+                unsafe_allow_html=True,
+            )
+            if wp.get("details"):
+                st.caption(f"⏱️ Waiting Period Check: {wp['details']}")
+            st.write("")
+
+            has_cl_pdf = bool(st.session_state.get("claim_preview"))
+            if has_cl_pdf:
+                main_c, pdf_c = st.columns([1.25, 0.95], gap="large")
+            else:
+                main_c, pdf_c = st.container(), None
+
+            with main_c:
+                # Triggered Exclusions
+                exclusions = cl_res.get("triggered_exclusions") or []
+                if exclusions:
+                    st.markdown(f"#### 🚫 Triggered Exclusions ({len(exclusions)})")
+                    for idx, ex in enumerate(exclusions):
+                        st.markdown(exclusion_card_html(ex), unsafe_allow_html=True)
+                        if ex.get("document") and ex.get("page"):
+                            st.button(
+                                f"🔍 Inspect {ex['document']} · p.{ex['page']}",
+                                key=f"cl_excl_btn_{idx}_{ex['document'][:18]}",
+                                on_click=_open_claim_pdf,
+                                args=(ex["document"], ex["page"], ex.get("quote") or ex.get("exclusion_name", "")),
+                            )
+                    st.write("")
+
+                # Clause-by-Clause Reasoning
+                steps = cl_res.get("clause_reasoning") or []
+                if steps:
+                    st.markdown(f"#### 📑 Clause-by-Clause Reasoning ({len(steps)} checks)")
+                    for idx, step in enumerate(steps, 1):
+                        st.markdown(reasoning_step_card_html(idx, step), unsafe_allow_html=True)
+                        if step.get("document") and step.get("page"):
+                            st.button(
+                                f"🔍 Inspect {step['document']} · p.{step['page']}",
+                                key=f"cl_step_btn_{idx}_{step['document'][:18]}",
+                                on_click=_open_claim_pdf,
+                                args=(step["document"], step["page"], step.get("quote") or step.get("title", "")),
+                            )
+                    st.write("")
+
+                # Required Filing Steps & Missing Information
+                f_col1, f_col2 = st.columns(2, gap="medium")
+                with f_col1:
+                    filing = cl_res.get("required_filing_steps") or []
+                    with st.container(border=True):
+                        st.markdown("**📋 Required Filing Steps & Deadlines**")
+                        if filing:
+                            for item in filing:
+                                st.markdown(f"- {item}")
+                        else:
+                            st.caption("No specific filing steps extracted.")
+                with f_col2:
+                    missing = cl_res.get("missing_information") or []
+                    with st.container(border=True):
+                        st.markdown("**❓ Adjuster Verification / Missing Info**")
+                        if missing:
+                            for item in missing:
+                                st.markdown(f"- {item}")
+                        else:
+                            st.caption("All required facts were provided in the scenario.")
+
+            if pdf_c is not None:
+                with pdf_c:
+                    prev = st.session_state.claim_preview
+                    on_src = prev["page"] == prev["source_page"]
+                    hl = prev["quote"] if (on_src and prev["quote"]) else None
+                    try:
+                        png, matches, total = fetch_page_image(prev["document"], prev["page"], hl)
+                        st.markdown(
+                            '<div class="pdf-bezel-header">'
+                            f'  <span>📑 <b>{html.escape(prev["document"])}.pdf</b></span>'
+                            f'  <span class="pdf-page-chip">Page {prev["page"]} / {total}</span>'
+                            '</div>',
+                            unsafe_allow_html=True,
+                        )
+                        pn = st.columns([1, 1, 1])
+                        pn[0].button("◀ Prev", on_click=_shift_claim_page, args=(-1,),
+                                     disabled=prev["page"] <= 1, width="stretch", key="cl_pdf_prev")
+                        pn[1].button("Next ▶", on_click=_shift_claim_page, args=(1,),
+                                     disabled=prev["page"] >= total, width="stretch", key="cl_pdf_next")
+                        pn[2].button("✖ Close", on_click=_close_claim_pdf,
+                                     width="stretch", key="cl_pdf_close")
+                        if on_src and hl:
+                            st.caption(
+                                f"✨ {matches} highlighted region(s)" if matches
+                                else "⚠️ Exact quote not located on page."
+                            )
+                        st.image(png, width="stretch")
+                    except Exception as e:
+                        st.error(f"Could not render page: {e}")
+                        st.button("✖ Close", on_click=_close_claim_pdf, key="cl_pdf_err_close")
 
 
 # ─── Main View: Observability Dashboard ───────────────────────────────────────

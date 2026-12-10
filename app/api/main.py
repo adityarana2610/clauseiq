@@ -9,6 +9,7 @@ Endpoints:
   GET  /metrics      → query observability metrics from SQLite telemetry
   GET  /documents/{document}/page/{page}?highlight=... → highlighted page PNG
   POST /compare      → structured side-by-side policy/endorsement diff matrix
+  POST /check-claim  → structured claim eligibility check across all doc_types
 
 Run with:
     uvicorn app.api.main:app --reload --port 8000
@@ -155,6 +156,36 @@ class CompareResponse(BaseModel):
     timings: dict[str, float]
     prompt_tokens: int
     completion_tokens: int
+
+
+class ClaimCheckRequest(BaseModel):
+    claim_scenario: str
+    policy_document: str | None = None
+    endorsement_documents: list[str] | None = None
+
+
+class ClaimCheckResponse(BaseModel):
+    claim_scenario: str
+    verdict: str
+    verdict_rationale: str
+    applicable_policy: str
+    applicable_endorsements: list[str]
+    deductible: str
+    payout_cap: str
+    estimated_net_payout_note: str
+    waiting_period_check: dict
+    triggered_exclusions: list[dict]
+    required_filing_steps: list[str]
+    missing_information: list[str]
+    clause_reasoning: list[dict]
+    retrieved_counts_by_type: dict[str, int]
+    sources: list[dict]
+    model: str
+    timings: dict[str, float]
+    prompt_tokens: int
+    completion_tokens: int
+    top_rerank_score: float | None = None
+    num_chunks_used: int
 
 
 # ─── Endpoints ────────────────────────────────────────────────────────────────
@@ -396,3 +427,34 @@ def compare_documents(request: CompareRequest):
         raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Comparison generation failed ({type(e).__name__}): {e}")
+
+
+@app.post("/check-claim", response_model=ClaimCheckResponse)
+def check_claim(request: ClaimCheckRequest):
+    """
+    Evaluate claim coverage eligibility using grouped retrieval across
+    policy, endorsement, exclusion, and claim procedure documents.
+    Returns a structured verdict (Covered | Excluded | Conditional),
+    deductible, payout cap, waiting period check, triggered exclusions,
+    and clause-by-clause cited reasoning.
+    """
+    if not request.claim_scenario.strip():
+        raise HTTPException(status_code=400, detail="Claim scenario cannot be empty.")
+
+    pipeline = get_pipeline()
+    _require_index(pipeline)
+
+    try:
+        return pipeline.check_claim(
+            claim_scenario=request.claim_scenario,
+            policy_document=request.policy_document,
+            endorsement_documents=request.endorsement_documents,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e).strip("'\""))
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Claim evaluation failed ({type(e).__name__}): {e}")
